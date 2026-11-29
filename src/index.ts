@@ -2,8 +2,9 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { defineCommand, runMain } from "citty";
-import { consola } from "consola";
 import Table from "cli-table3";
+import { consola } from "consola";
+import pkg from "../package.json" with { type: "json" };
 
 const caddyfile = () => process.env.CADDYFILE ?? `${homedir()}/caddy/Caddyfile`;
 
@@ -13,6 +14,7 @@ function parseBlocks(text: string) {
     name: m[1],
     body: m[2] ?? "",
     match: m[0],
+    index: m.index,
   }));
 }
 
@@ -38,7 +40,7 @@ function load() {
 }
 
 const main = defineCommand({
-  meta: { name: "caddy+", version: "0.1.0", description: "Manage local Caddy dev domains" },
+  meta: { name: "caddy+", version: pkg.version, description: "Manage local Caddy dev domains" },
   subCommands: {
     list: defineCommand({
       meta: { name: "list", description: "List domains in the Caddyfile" },
@@ -48,7 +50,13 @@ const main = defineCommand({
       async run({ args }) {
         const blocks = parseBlocks(await load());
         if (args.json) {
-          console.log(JSON.stringify(blocks.map((b) => ({ domain: b.name, port: portOf(b.body) })), null, 2));
+          console.log(
+            JSON.stringify(
+              blocks.map((b) => ({ domain: b.name, port: portOf(b.body) })),
+              null,
+              2,
+            ),
+          );
           return;
         }
         if (!blocks.length) return consola.warn("No site blocks found");
@@ -87,7 +95,7 @@ const main = defineCommand({
         }
         const collision = blocks.find((b) => portOf(b.body) === portNum);
         if (collision) consola.warn(`port ${port} already proxied by ${collision.name}`);
-        text = text.trimEnd() + `\n\n${name} {\n    tls internal\n    reverse_proxy localhost:${port}\n}\n`;
+        text = `${text.trimEnd()}\n\n${name} {\n    tls internal\n    reverse_proxy localhost:${port}\n}\n`;
         await writeFile(caddyfile(), text);
         consola.success(`${name} → localhost:${port}`);
         await reload();
@@ -116,7 +124,15 @@ const main = defineCommand({
           process.exitCode = 1;
           return;
         }
-        await writeFile(caddyfile(), text.replace(block.match, "").replace(/^\n+/, ""));
+        // The flat-block parser stops at the first "}", so cutting such a block would corrupt the file
+        if (block.body.includes("{")) {
+          consola.error(`${name} contains nested braces — remove it with \`caddy+ edit\``);
+          process.exitCode = 1;
+          return;
+        }
+        // Slice by position: String.replace could hit the same text inside an earlier block (a-bob vs bob)
+        const rest = text.slice(0, block.index) + text.slice(block.index + block.match.length);
+        await writeFile(caddyfile(), rest.replace(/^\n+/, ""));
         consola.success(`${name} removed`);
         await reload();
       },
